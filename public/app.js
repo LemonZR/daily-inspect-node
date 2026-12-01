@@ -1117,9 +1117,14 @@ function kv(k, v) { return '<div class="kv-item"><div class="k">' + k + '</div><
 // headHtml/tailHtml: 可选包裹(表格用, 让折叠条落在表格外侧)。
 function foldList(box, items, pageSize, rowHtml, emptyHtml, bindAfter, headHtml, tailHtml) {
   items = items || [];
-  var shown = pageSize, step = pageSize;
+  // 展开条数记在容器上: 局部重绘(点开某天明细/锁状态刷新/筛选)后不再自动折叠回第一页。
+  // 两个列表共用同一 box 也不会串状态, 因为每个 box 各自保存自己的计数。
+  var shownKey = '__foldShown';
+  var shown = Math.max(pageSize, Number(box[shownKey]) || 0), step = pageSize;
   function draw() {
     if (!items.length) { box.innerHTML = emptyHtml || '<div class="hint">暂无记录。</div>'; return; }
+    // 数据变少(筛选/删除)时收敛展开量, 避免停留在空白页; 数据恢复后再按记忆展开。
+    shown = Math.min(shown, Math.max(pageSize, items.length));
     var n = Math.min(shown, items.length), rows = '';
     for (var i = 0; i < n; i++) rows += rowHtml(items[i], i);
     var h = (headHtml || '') + rows + (tailHtml || '');
@@ -1130,6 +1135,7 @@ function foldList(box, items, pageSize, rowHtml, emptyHtml, bindAfter, headHtml,
       h += '<span class="fold-count">显示 ' + n + ' / ' + items.length + ' 条</span></div>';
     }
     box.innerHTML = h;
+    box[shownKey] = shown;
     var more = box.querySelector('[data-fold="more"]');
     if (more) more.onclick = function () { shown = Math.min(shown + step, items.length); draw(); };
     var less = box.querySelector('[data-fold="less"]');

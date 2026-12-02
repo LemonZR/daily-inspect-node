@@ -2055,27 +2055,52 @@ function reshootDayInner(dayKey) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dayKey)) return reject(new Error('非法日期: ' + dayKey));
     const runDir = path.join(EVIDENCE_DIR, dayKey);
     const mf = path.join(runDir, 'manifest.csv');
-    if (!fs.existsSync(mf)) return reject(new Error('该日没有 manifest.csv'));
     const py = detectPython();
     if (!py) return reject(new Error('未找到可用的 Python 渲染器'));
     const st = def(config.settings, {});
-    // 解析 manifest → 可重渲染行(状态 ok 且 .ansi 存在; 失败命令无内容可渲染)
-    const raw = fs.readFileSync(mf, 'utf8').replace(/^\ufeff/, '');
-    const rows = [];
+    // 解析 manifest → 可重渲染行。
+    // 汇总缺失后重建的清单状态列为空, 手工补录的 .ansi 也可能没有清单行;
+    // 因此改为「以磁盘上实际存在的 .ansi 为准」, 清单仅用于补全标题元数据。
+    const raw = fs.existsSync(mf) ? fs.readFileSync(mf, 'utf8').replace(/^\ufeff/, '') : '';
+    const byKey = {}, skipped = {};
     raw.split('\n').forEach(function (l, i) {
       if (!l.trim()) return;
       if (i === 0 && l.indexOf('批次,') === 0) return;
       const c = parseManifestLine(l);
-      if (c.length < 13 || c[8] !== 'ok' || !c[12]) return;
+      if (c.length < 13 || !c[12]) return;
       const fileRel = String(c[12]).replace(/\\/g, '/');
       if (!fileRel || fileRel.indexOf('..') >= 0) return;
       const ansiAbs = path.join(runDir, fileRel.replace(/\//g, path.sep));
       if (!fs.existsSync(ansiAbs)) return;
-      rows.push({ c: c, fileRel: fileRel, ansiAbs: ansiAbs,
-        base: path.basename(fileRel).replace(/\.ansi$/i, ''),
-        serverFolder: fileRel.split('/')[0] });
+      // 明确失败的命令仍跳过; 状态为空(重建清单)则以 .ansi 存在为准
+      if (c[8] && c[8] !== 'ok') { skipped[fileRel] = 1; return; }
+      const base = path.basename(fileRel).replace(/\.ansi$/i, '');
+      const serverFolder = fileRel.split('/')[0];
+      byKey[fileRel] = { c: c, fileRel: fileRel, ansiAbs: ansiAbs,
+        base: base, serverFolder: serverFolder };
     });
-    if (!rows.length) return reject(new Error('该日没有可重渲染的原始输出(需状态 ok 且 .ansi 存在)'));
+    // 扫描磁盘补齐清单里没有的 .ansi(例如从其它日期补录的原始输出)
+    let allFiles = [];
+    try { allFiles = walkFiles(runDir); } catch (e) {}
+    allFiles.forEach(function (fileRel) {
+      if (!/\.ansi$/i.test(fileRel) || fileRel.indexOf('..') >= 0) return;
+      if (byKey[fileRel] || skipped[fileRel]) return;
+      const parts = fileRel.replace(/\\/g, '/').split('/');
+      const serverFolder = parts.length > 1 ? parts.slice(0, -1).join('/') : '';
+      const base = parts[parts.length - 1].replace(/\.ansi$/i, '');
+      // 文件名 = <批次HHMMSS[_n]>_<3位序号>_<服务器名30>_<命令名24>
+      const m = /^(\d{6}(?:_\d+)?)_(\d{3})_(.+)$/.exec(base);
+      const srv = serverFolder.split('/')[0] || '';
+      let cmdName = m ? m[3] : base;
+      if (srv && cmdName.indexOf(srv) === 0) cmdName = cmdName.slice(srv.length + 1);
+      // c 列位与 manifestRow 一致: [2]主机 [3]命令ID [6]命令 [7]时间 [12]原始文件
+      const c = ['', '', srv, '', '', cmdName || base, cmdName || base, '', '', 0, '', 0, fileRel, '', ''];
+      byKey[fileRel] = { c: c, fileRel: fileRel,
+        ansiAbs: path.join(runDir, fileRel.replace(/\//g, path.sep)),
+        base: base, serverFolder: serverFolder };
+    });
+    const rows = Object.keys(byKey).sort().map(function (k) { return byKey[k]; });
+    if (!rows.length) return reject(new Error('该日没有可重渲染的原始输出(磁盘上未找到 .ansi)'));
     const jobs = rows.map(function (r) {
       const pngRel = r.serverFolder + '/' + r.base + '.png';
       const prompt = 'root@' + r.c[2] + ':~$ ' + r.c[6];
@@ -2117,7 +2142,9 @@ function reshootDayInner(dayKey) {
         const pngAbs = path.join(runDir, (r.serverFolder + '/' + r.base + '.png').replace(/\//g, path.sep));
         if (fs.existsSync(pngAbs)) pngInfo[r.fileRel] = [r.serverFolder + '/' + r.base + '.png', fs.statSync(pngAbs).size];
       });
-      const body = raw.split('\n').map(function (l, i) {
+      // 清单原本不存在时只写表头, 避免落下一个只有 BOM 的空清单
+      const lines = raw ? raw.split('\n') : [MANIFEST_HEADER.replace(/\n$/, '')];
+      const body = lines.map(function (l, i) {
         if (!l.trim()) return '';
         if (i === 0 && l.indexOf('批次,') === 0) return l;
         const c = parseManifestLine(l);

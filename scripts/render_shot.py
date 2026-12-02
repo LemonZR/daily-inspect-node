@@ -64,7 +64,8 @@ _probe_draw = ImageDraw.Draw(_probe_img)
 
 # 随程序自带的字体目录(程序根目录/vendor/linux/fonts), 让 auto 模式在离线、
 # 系统未装中文字体时也能找到文泉驿, 真正做到"拷贝整个目录即可运行"。
-_BUNDLED_FONT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "vendor", "linux", "fonts")
+_APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_BUNDLED_FONT_DIR = os.path.join(_APP_ROOT, "vendor", "linux", "fonts")
 
 
 def pick_font_path(setting):

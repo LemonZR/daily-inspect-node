@@ -263,6 +263,7 @@ def main():
     ap.add_argument("--upsert-run")
     ap.add_argument("--rebuild")
     ap.add_argument("--stats", action="store_true")
+    ap.add_argument("--lookup-command", help="命令名列表 JSON 文件, 返回历史真实的 command_id/command")
     args = ap.parse_args()
 
     conn = connect(args.db)
@@ -274,6 +275,20 @@ def main():
     elif args.rebuild:
         n = rebuild(conn, args.rebuild)
         print(json.dumps({"ok": True, "action": "rebuild", "runs": n}))
+    elif args.lookup_command:
+        # 按命令名反查归档当时记录的真实命令(优先级最高的可靠来源)。
+        # 同一命令名多次出现取最近一次; 输出 {名称: {id, command}}。
+        with open(args.lookup_command, "r", encoding="utf-8") as f:
+            names = json.load(f)
+        out = {}
+        cur = conn.cursor()
+        for nm in names:
+            row = cur.execute(
+                "SELECT command_id, command FROM cmds WHERE command_name=? "
+                "ORDER BY ts DESC LIMIT 1", (nm,)).fetchone()
+            if row:
+                out[nm] = {"id": row[0] or "", "command": row[1] or ""}
+        print(json.dumps(out))
     elif args.stats:
         cur = conn.cursor()
         runs = cur.execute("SELECT COUNT(*) FROM runs").fetchone()[0]

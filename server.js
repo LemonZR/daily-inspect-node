@@ -2079,6 +2079,22 @@ function reshootDayInner(dayKey) {
       byKey[fileRel] = { c: c, fileRel: fileRel, ansiAbs: ansiAbs,
         base: base, serverFolder: serverFolder };
     });
+    // 补录行需要还原真实命令行: 按命令名(或命令ID)从当前配置反查。
+    // 中文命令名绝不能当命令行用(会渲染成 root@host:~$ 系统版本信息)。
+    const commandDefs = def(config.commands, []);
+    const commandByName = {};
+    commandDefs.forEach(function (cd) {
+      if (!cd) return;
+      if (cd.name) commandByName[String(cd.name)] = cd;
+      if (cd.id) commandByName[String(cd.id)] = cd;
+    });
+    // 归档当时记录的真实命令优先; 查不到才退回当前配置。
+    const histCmds = lookupHistoricCommands(Object.keys(commandByName));
+    Object.keys(histCmds).forEach(function (k) {
+      commandByName[k] = { id: histCmds[k].id, command: histCmds[k].command };
+    });
+    const tagOf = function (base) { const mm = /^(\d{6}(?:_\d+)?)_/.exec(base); return mm ? mm[1] : ''; };
+    const seqOf = function (base) { const mm = /^\d{6}(?:_\d+)?_(\d{3})_/.exec(base); return mm ? mm[1] : ''; };
     // 扫描磁盘补齐清单里没有的 .ansi(例如从其它日期补录的原始输出)
     let allFiles = [];
     try { allFiles = walkFiles(runDir); } catch (e) {}
@@ -2093,8 +2109,11 @@ function reshootDayInner(dayKey) {
       const srv = serverFolder.split('/')[0] || '';
       let cmdName = m ? m[3] : base;
       if (srv && cmdName.indexOf(srv) === 0) cmdName = cmdName.slice(srv.length + 1);
-      // c 列位与 manifestRow 一致: [2]主机 [3]命令ID [6]命令 [7]时间 [12]原始文件
-      const c = ['', '', srv, '', '', cmdName || base, cmdName || base, '', '', 0, '', 0, fileRel, '', ''];
+      // 命令名绝不能当命令行用: 按配置反查真实命令, 查不到留空, 不伪造。
+      const cd = commandByName[String(cmdName || '')] || null;
+      // c 列位与表头一致: [0]批次 [1]序号 [2]服务器名 [3]主机 [4]命令ID [5]命令名称 [6]命令 [12]原始文件
+      const c = [tagOf(base), seqOf(base), srv, srv, cd ? String(cd.id) : '', cmdName || base,
+        cd ? def(cd.command, '') : '', '', '', 0, '', 0, fileRel, '', ''];
       byKey[fileRel] = { c: c, fileRel: fileRel,
         ansiAbs: path.join(runDir, fileRel.replace(/\//g, path.sep)),
         base: base, serverFolder: serverFolder };
@@ -2142,8 +2161,9 @@ function reshootDayInner(dayKey) {
         const pngAbs = path.join(runDir, (r.serverFolder + '/' + r.base + '.png').replace(/\//g, path.sep));
         if (fs.existsSync(pngAbs)) pngInfo[r.fileRel] = [r.serverFolder + '/' + r.base + '.png', fs.statSync(pngAbs).size];
       });
-      // 清单原本不存在时只写表头, 避免落下一个只有 BOM 的空清单
-      const lines = raw ? raw.split('\n') : [MANIFEST_HEADER.replace(/\n$/, '')];
+      // 清单原本不存在时, 除表头外还要把磁盘补录的行写回, 否则只剩表头。
+      let lines = raw ? raw.split('\n') : [];
+      if (!lines.length || lines[0].indexOf('批次,') !== 0) lines.unshift(MANIFEST_HEADER.replace(/\n$/, ''));
       const body = lines.map(function (l, i) {
         if (!l.trim()) return '';
         if (i === 0 && l.indexOf('批次,') === 0) return l;
@@ -2153,8 +2173,16 @@ function reshootDayInner(dayKey) {
         if (!upd) return l;
         c[10] = upd[0]; c[11] = upd[1];
         return c.map(csvCell).join(',');
-      }).filter(function (l) { return l !== ''; }).join('\n');
-      atomicWrite(mf, '\ufeff' + body + '\n');
+      }).filter(function (l) { return l !== ''; });
+      // 追加磁盘扫描补录、但清单里没有的行(带截图列信息)
+      rows.forEach(function (r) {
+        if (raw && raw.indexOf(r.fileRel) >= 0) return;
+        if (!pngInfo[r.fileRel]) return;
+        const c = r.c.map(function (v) { return v; });
+        c[10] = pngInfo[r.fileRel][0]; c[11] = pngInfo[r.fileRel][1];
+        body.push(c.map(csvCell).join(','));
+      });
+      atomicWrite(mf, '\ufeff' + body.join('\n') + '\n');
       // PNG 已替换: 同步重算校验清单, 否则 SHA256SUMS 与归档内容对不上
       writeSha256Sums(runDir);
       // 清掉该日 zip 缓存, 下次下载按新截图重新打包
@@ -2163,7 +2191,7 @@ function reshootDayInner(dayKey) {
           if (n.indexOf('archive_' + dayKey) === 0) { try { fs.unlinkSync(path.join(ZIP_DIR, n)); } catch (e) {} }
         });
       } catch (e) {}
-      console.log('[reshoot] ' + dayKey + ' 重渲染 ' + (result.ok || 0) + '/' + jobs.length + ' 张');
+      console.log('[reshoot] ' + dayKey + ' 重渲染 ' + (result.ok || 0) + '/' + jobs.length + ' 张; 磁盘补录 ' + rows.filter(function (r) { return !raw || raw.indexOf(r.fileRel) < 0; }).length + ' 条');
       resolve({ ok: def(result.ok, 0), failed: def(result.failed, 0), total: jobs.length });
     });
   });
@@ -2569,6 +2597,32 @@ function recoveredTriggers(day, tags) {
   tags.forEach(function (t) { if (!out[t]) out[t] = 'unknown'; });
   return out;
 }
+// 从 SQLite 归档索引反查「命令名 -> 当时真实执行的命令」。
+// 比查当前 config 可靠: 索引写于归档当时, 不受后续配置改动影响。
+// 返回 { name: {id, command} }; Python/索引不可用时返回空对象(调用方留空, 不伪造)。
+function lookupHistoricCommands(names) {
+  const out = {};
+  if (!names || !names.length) return out;
+  const dbPath = path.join(EVIDENCE_DIR, 'index.db');
+  const py = detectPython();
+  if (!py || !fs.existsSync(dbPath)) return out;
+  let tmp = '';
+  try {
+    tmp = path.join(os.tmpdir(), 'di_cmdlookup_' + process.pid + '_' + Date.now() + '.json');
+    fs.writeFileSync(tmp, JSON.stringify(names), 'utf8');
+    const o = execFileSync(py, [path.join(ROOT, 'scripts', 'index_evidence.py'),
+      '--db', dbPath, '--lookup-command', tmp],
+      { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const r = JSON.parse(String(o).trim().split('\n').slice(-1)[0]);
+    Object.keys(r || {}).forEach(function (k) { out[k] = r[k]; });
+  } catch (e) {
+    console.warn('[reshoot] 历史命令反查失败(将留空, 不伪造): ' + e.message.slice(0, 120));
+  } finally {
+    try { if (tmp) fs.unlinkSync(tmp); } catch (e) {}
+  }
+  return out;
+}
+
 function repairDayMeta(day, dayDir) {
   const sumPath = path.join(dayDir, '00_summary.json');
   const needed = !fs.existsSync(sumPath) || !fs.existsSync(path.join(dayDir, 'manifest.csv'))
@@ -2577,6 +2631,14 @@ function repairDayMeta(day, dayDir) {
   if (metaRepairTried[day]) return { repaired: false, needed: true, skipped: true };
   metaRepairTried[day] = true;
   try {
+    // 清单重建时反查命令ID与真实命令行: 优先归档索引(当时真实值),
+    // 再用当前配置兜底; 两者都查不到则留空, 绝不把中文命令名当命令。
+    const commandDefs = def(config.commands, []);
+    const cmdByName = {};
+    commandDefs.forEach(function (cd) {
+      if (cd && cd.name) cmdByName[String(cd.name)] = cd;
+    });
+    const histCmds = lookupHistoricCommands(Object.keys(cmdByName));
     const batchStats = {}; // tag -> {ts, servers:{}, commands, shots, rows:[]}
     fs.readdirSync(dayDir).forEach(function (srv) {
       const sub = path.join(dayDir, srv);
@@ -2601,7 +2663,11 @@ function repairDayMeta(day, dayDir) {
         let row = b.rowsByCmd[ck];
         if (!row) {
           // 末两列为「失败分类/失败原因」: 重建只能从现存文件推断, 留空。
-          row = [tag, seq, srv, '', '', cmdName, '', '', '', 0, '', 0, '', '', ''];
+          // [4]命令ID [5]命令名称 [6]命令: 能反查就填真实值, 查不到留空(不伪造)。
+          const hist = histCmds[String(cmdName || '')];
+          const cd = hist || cmdByName[String(cmdName || '')];
+          row = [tag, seq, srv, srv, cd ? String(cd.id || '') : '', cmdName,
+            cd ? def(cd.command, '') : '', '', '', 0, '', 0, '', '', ''];
           b.rowsByCmd[ck] = row;
           b.rows.push(row);
         }

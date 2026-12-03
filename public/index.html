@@ -223,8 +223,8 @@
             <label>SQLite 索引
               <select id="setSqlite"><option value="true">开启</option><option value="false">关闭</option></select>
             </label>
-            <label>等宽字体文件 (auto=自动)<input id="setFontPath" placeholder="auto 或 C:/Windows/Fonts/consola.ttf" /></label>
-            <label>中文字体文件 (auto=自动)<input id="setCjkFontPath" placeholder="auto 或 C:/Windows/Fonts/simsun.ttc" /></label>
+            <label>等宽字体文件 (auto=自动)<input id="setFontPath" placeholder="auto 或 ./vendor/fonts/consola.ttf" /></label>
+            <label>中文字体文件 (auto=自动)<input id="setCjkFontPath" placeholder="auto 或 ./vendor/linux/fonts/wqy-zenhei.ttc" /></label>
             <label>Python 路径 (空白=自动)<input id="setPythonExe" placeholder="python / python3 / ./venv/bin/python" /></label>
           </div>
         </section>
@@ -272,6 +272,35 @@
       </div>
       <div class="modal-body">
         <pre id="detailTerminal" class="term bigterm"></pre>
+      </div>
+    </div>
+  </div>
+
+  <!-- 内存/磁盘指标历史弹窗 -->
+  <div id="metricModal" class="modal" hidden>
+    <div class="modal-box wide">
+      <div class="modal-head">
+        <h2 id="metricModalTitle">指标历史</h2>
+        <div>
+          <button class="btn ghost" id="btnCloseMetric">✕ 关闭</button>
+        </div>
+      </div>
+      <div class="metric-filters">
+        <label>服务器 <select id="mfServer"><option value="">全部服务器</option></select></label>
+        <label>告警 <select id="mfAlert">
+          <option value="">全部</option>
+          <option value="alert">仅告警</option>
+          <option value="ok">仅正常</option>
+        </select></label>
+        <label>条数 <select id="mfLimit">
+          <option value="200">200</option><option value="500" selected>500</option>
+          <option value="1000">1000</option><option value="2000">2000</option>
+        </select></label>
+        <button class="btn tiny" id="mfRefresh">刷新</button>
+        <span id="mfCount" class="metric-count"></span>
+      </div>
+      <div class="modal-body">
+        <div id="metricHistoryBody" class="metric-history">加载中…</div>
       </div>
     </div>
   </div>

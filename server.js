@@ -19,6 +19,7 @@ const fs = require('fs');
 const path = require('path');
 const url = require('url');
 const crypto = require('crypto');
+const os = require('os');
 const { exec, execFile, execFileSync, spawn } = require('child_process');
 
 const ROOT = __dirname;
@@ -238,12 +239,24 @@ function decodeBuf(buf) {
   }
 }
 // 原子写: 先写临时文件再 rename, 避免断电/崩溃时留下半截文件 (留证/索引的健壮性关键)。
+// Windows 下目标若被 Excel/编辑器独占打开, rename 会报 EPERM; 此时清理临时文件并抛出可读错误,
+// 由调用方转成接口提示, 不能让后台服务进程因此崩溃。
 function atomicWrite(file, data) {
   const dir = path.dirname(file);
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
   const tmp = file + '.tmp' + process.pid + '_' + Date.now();
   fs.writeFileSync(tmp, data);
-  fs.renameSync(tmp, file);
+  try {
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    try { fs.unlinkSync(tmp); } catch (e2) {}
+    if (e.code === 'EPERM' || e.code === 'EACCES' || e.code === 'EBUSY') {
+      const err = new Error('无法覆盖 ' + file + '：文件正被其它程序占用（如 Excel/编辑器），或为只读；请先关闭后重试');
+      err.code = e.code;
+      throw err;
+    }
+    throw e;
+  }
 }
 // ---------- 密码加密 (跨平台, Node 内置 crypto, 零外部依赖) ----------
 // 密文格式: enc:v1:<base64url(iv)>.<base64url(tag)>.<base64url(ciphertext)>
@@ -696,8 +709,8 @@ function whichCmd(name) {
     return out && String(out).trim().length ? String(out).trim().split(/\r?\n/)[0] : null;
   } catch (e) { return null; }
 }
-// 工具解析: 先看系统 PATH；若本地存在 vendor/<平台>/bin/<name> 也兼容（老版本随包布局）。
-// 开源版不携带这些二进制，密码登录请自行安装 sshpass / plink（见 README）。
+// 工具解析: 优先用程序目录自带版 vendor/<平台>/bin/<name>, 找不到再回退系统 PATH。
+// 自带二进制从 Windows 拷过去会丢执行位, 这里补 chmod; 返回绝对路径, 不依赖 PATH。
 function resolveToolPath(name) {
   const sub = process.platform === 'win32' ? 'win' : (process.platform === 'darwin' ? 'mac' : 'linux');
   const bundled = path.join(ROOT, 'vendor', sub, 'bin', name);
@@ -713,14 +726,16 @@ function passwordTool() {
     if (p) return { tool: 'plink', path: p, error: null };
     return { tool: null, path: null, error:
       '未检测到 plink.exe(PuTTY 命令行)。Windows 下密码登录依赖它。\n' +
-      '请安装 PuTTY 并把 plink.exe 加入 PATH，或从 https://the.earth.li/~sgtatham/putty/latest/w32/plink.exe 下载。\n' +
-      '首次连接新主机若报主机密钥未缓存，先手工跑一次 plink -pw 密码 用户@IP exit。\n' +
+      '随包文件应在程序目录 vendor/win/bin/plink.exe（PuTTY 0.85 w32, Win7 通用）；' +
+      '若被删可从 https://the.earth.li/~sgtatham/putty/latest/w32/plink.exe 重新下载，' +
+      'SHA256 见 vendor/win/bin/SHA256SUMS。\n' +
+      '首次连接新主机若报主机密钥未缓存，先手工跑一次随包 plink -pw 密码 用户@IP exit。\n' +
       '(若只想用密钥登录, 把该服务器认证方式改为 密钥(免密) 即可。)' };
   }
   const p = resolveToolPath('sshpass');
   if (p) return { tool: 'sshpass', path: p, error: null };
   return { tool: null, path: null, error:
-    '未检测到 sshpass。请自行安装: apt-get install -y sshpass 或 yum install -y sshpass。\n(或改用密钥(免密)登录。)' };
+    '未检测到 sshpass。程序自带版应在 vendor/linux/bin/sshpass；若被删可自行安装: apt-get install -y sshpass 或 yum install -y sshpass。\n(或改用密钥(免密)登录。)' };
 }
 function resolveKeyPath(key) {
   if (!key) return key;
@@ -877,7 +892,7 @@ function runCommand(server, chk) {
             return;
           }
           if (process.platform === 'win32' && auth === 'password' && /host key|cache|not cached/i.test(msg)) {
-            msg += '\n\n提示: plink 首次连接未知主机会被拒绝。请先命令行执行一次:\n  plink -pw 密码 ' + def(ssh.user, 'root') + '@' + server.host + ' exit';
+            msg += '\n\n提示: plink 首次连接未知主机会被拒绝。请先命令行执行一次（用随包那份）:\n  "' + path.join(ROOT, 'vendor', 'win', 'bin', 'plink.exe') + '" -pw 密码 ' + def(ssh.user, 'root') + '@' + server.host + ' exit';
           }
           msg += sshErrorHint(msg);
           return finish(new Error(maskSshSecrets(msg, ssh, auth)));
@@ -1146,6 +1161,7 @@ function collectOne(st, chk) {
     }
     st.results.set(chk.id, e);
     persistLocal(st.server.id, chk.id, e);
+    queueMetricHistory(st.server, chk, parsed, out.ts, 'poll'); // 轮询指标入库
   }).catch(function (err) {
     const e = st.results.get(chk.id) || { latest: null, series: [], error: null, lastFlush: 0, lastRun: Date.now() };
     const cat = classifyFailure(err);
@@ -1467,10 +1483,11 @@ function runInspection(trigger) {
         // 回写实时看板: pollIntervalMs=0 时巡检是唯一采集来源, 若只写归档不回写,
         // 看板会永远停在"等待首次采集…"(只显示启动时 restoreLocal 读回的残留)。
         // 关键: 回写失败绝不能影响留证/截图 —— 整段包 try/catch, 与下面的 row 构造彻底解耦。
+        let parsed = null;
+        try { parsed = parseResult(chk, out.raw); } catch (e) { parsed = null; }
         try {
           const st = state.get(server.id);
           if (st) {
-            const parsed = parseResult(chk, out.raw);
             const e = st.results.get(chk.id) || { latest: null, series: [], error: null, lastFlush: 0, lastRun: 0 };
             e.latest = { ts: out.ts, raw: out.raw, command: chk.command, name: chk.name, durationMs: out.durationMs, parsed: parsed };
             e.online = true; e.error = null;
@@ -1483,6 +1500,8 @@ function runInspection(trigger) {
             persistLocal(server.id, chk.id, e);
           }
         } catch (ignored) { /* 看板回写失败不影响留证 */ }
+        // 指标历史单独落库(内部自带 try/catch, 失败绝不影响留证/截图)
+        queueMetricHistory(server, chk, parsed, out.ts, trigger, runId);
         // 留证只保存原始输出, 不做数值解析(解析结果只属于实时看板, 写入归档从未被任何清单使用)
         const row = {
           seq: seq, serverId: server.id, serverName: server.name, serverFolder: folder,
@@ -1837,6 +1856,46 @@ let pyCache = undefined;       // 仅需能跑 sqlite3 的 python(建索引), �
 const PY_CANDIDATES = ['python3', 'python3.10', 'python3.11', 'python3.12', 'python3.13',
   'python3.9', 'python3.8', 'python3.7', 'python', 'py'];
 // 找一个可用的 python 解释器 (只验证能 import sqlite3; 用于索引, 与截图解耦)
+// 指标历史: 把每次轮询/巡检采到的内存/磁盘使用率写入 index.db 的 metric_history 表。
+// 只记精简字段(时间/来源/指标/服务器名/IP/使用率/告警级别), 不记原始输出、不碰留证。
+// 写入失败绝不影响采集(与索引更新同样的容错策略), 且用队列+定时批量落库避免每条一次 Python 进程。
+const METRIC_BATCH = [];
+let metricFlushTimer = null;
+const METRIC_FLUSH_MS = 5000;
+function queueMetricHistory(server, chk, parsed, ts, source, runId) {
+  try {
+    if (!parsed || parsed.value == null) return;
+    const p = inferParser(chk);
+    if (p !== 'free' && p !== 'df') return; // 只记内存/磁盘
+    METRIC_BATCH.push({
+      ts: def(ts, Date.now()), source: String(source || 'poll'),
+      metric: p === 'free' ? 'mem' : 'disk',
+      server_id: String(server.id || ''), server_name: String(server.name || ''),
+      server_ip: String(server.host || ''), value: parsed.value,
+      severity: severityOf(chk, parsed.value), run_id: String(runId || '')
+    });
+    if (!metricFlushTimer) metricFlushTimer = setTimeout(flushMetricHistory, METRIC_FLUSH_MS);
+  } catch (e) { console.error('[metrics] 入队失败(不影响采集): ' + e.message); }
+}
+function flushMetricHistory() {
+  if (metricFlushTimer) { clearTimeout(metricFlushTimer); metricFlushTimer = null; }
+  if (!METRIC_BATCH.length) return;
+  const batch = METRIC_BATCH.splice(0, METRIC_BATCH.length);
+  const py = detectPython();
+  if (!py) return; // 无 Python: 丢弃本批, 不影响采集(指标历史是附加能力)
+  let specPath = null;
+  try {
+    specPath = path.join(DATA_DIR, '_metrics_' + process.pid + '.json');
+    atomicWrite(specPath, JSON.stringify(batch));
+    const dbPath = path.join(EVIDENCE_DIR, 'index.db');
+    execFileSync(py, [path.join(ROOT, 'scripts', 'index_evidence.py'), '--db', dbPath, '--append-metrics', specPath],
+      { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch (e) {
+    console.warn('[metrics] 指标历史写入失败(不影响采集): ' + e.message);
+  } finally {
+    if (specPath) { try { fs.unlinkSync(specPath); } catch (e) {} }
+  }
+}
 function detectPython() {
   if (pyCache !== undefined) return pyCache;
   const st = config.settings || {};
@@ -1965,7 +2024,7 @@ function detectRenderer() {
       execFileSync(cand, ['-c', 'import sys; assert sys.version_info[0] >= 3; import pyte, PIL; from PIL import Image; Image.new("RGB",(1,1)); print(PIL.__version__)'],
         { env: pythonEnv(cand), timeout: 10000, stdio: ['ignore', 'pipe', 'pipe'] });
       rendererCache = cand;
-      console.log('[shot] 渲染器就绪: ' + cand + '（本地兜底库: ' + (pylibDir(cand) || '未启用') + '）');
+      console.log('[shot] 渲染器就绪: ' + cand + '（随包 pylib: ' + (pylibDir(cand) || '未启用') + '）');
       return rendererCache;
     } catch (e) {
       const raw = ((e.stderr && String(e.stderr)) || e.message || '').trim();
@@ -1975,7 +2034,7 @@ function detectRenderer() {
   }
   console.error('[shot] 所有 Python 候选都没有可用的 pyte/Pillow：');
   reasons.forEach(function (r) { console.error('[shot]   ' + r); });
-  console.error('[shot] 请先运行 install.sh / install.bat 安装截图依赖（pip install -r requirements.txt）。');
+  console.error('[shot] 随包兜底目录: ' + path.join(ROOT, 'vendor', 'pylib') + '（需含 cp38/cp310 子目录）');
   rendererCache = null;
   return null;
 }
@@ -2120,6 +2179,12 @@ function reshootDayInner(dayKey) {
     });
     const rows = Object.keys(byKey).sort().map(function (k) { return byKey[k]; });
     if (!rows.length) return reject(new Error('该日没有可重渲染的原始输出(磁盘上未找到 .ansi)'));
+    // 回填时间列: 重建/补录的行时间为空会让 PNG header 的两个竖线之间空白。
+    // 权威来源 index.db 的批次 ts; 查不到用日期+文件名批次(采集时刻)兜底; 不伪造。
+    const histTimes = lookupHistoricTimes([dayKey]);
+    rows.forEach(function (r) {
+      if (!r.c[7]) r.c[7] = evidenceTimeText(dayKey, tagOf(r.base), histTimes);
+    });
     const jobs = rows.map(function (r) {
       const pngRel = r.serverFolder + '/' + r.base + '.png';
       const prompt = 'root@' + r.c[2] + ':~$ ' + r.c[6];
@@ -2161,6 +2226,9 @@ function reshootDayInner(dayKey) {
         const pngAbs = path.join(runDir, (r.serverFolder + '/' + r.base + '.png').replace(/\//g, path.sep));
         if (fs.existsSync(pngAbs)) pngInfo[r.fileRel] = [r.serverFolder + '/' + r.base + '.png', fs.statSync(pngAbs).size];
       });
+      // rows 里补好的时间也要落到清单行, 否则下次重出仍是空的。
+      const timeByFile = {};
+      rows.forEach(function (r) { if (r.c[7]) timeByFile[r.fileRel] = r.c[7]; });
       // 清单原本不存在时, 除表头外还要把磁盘补录的行写回, 否则只剩表头。
       let lines = raw ? raw.split('\n') : [];
       if (!lines.length || lines[0].indexOf('批次,') !== 0) lines.unshift(MANIFEST_HEADER.replace(/\n$/, ''));
@@ -2169,9 +2237,11 @@ function reshootDayInner(dayKey) {
         if (i === 0 && l.indexOf('批次,') === 0) return l;
         const c = parseManifestLine(l);
         if (c.length < 13) return l;
-        const upd = pngInfo[String(c[12] || '').replace(/\\/g, '/')];
+        const fileRel = String(c[12] || '').replace(/\\/g, '/');
+        const upd = pngInfo[fileRel];
         if (!upd) return l;
         c[10] = upd[0]; c[11] = upd[1];
+        if (!c[7] && timeByFile[fileRel]) c[7] = timeByFile[fileRel];
         return c.map(csvCell).join(',');
       }).filter(function (l) { return l !== ''; });
       // 追加磁盘扫描补录、但清单里没有的行(带截图列信息)
@@ -2182,17 +2252,23 @@ function reshootDayInner(dayKey) {
         c[10] = pngInfo[r.fileRel][0]; c[11] = pngInfo[r.fileRel][1];
         body.push(c.map(csvCell).join(','));
       });
-      atomicWrite(mf, '\ufeff' + body.join('\n') + '\n');
-      // PNG 已替换: 同步重算校验清单, 否则 SHA256SUMS 与归档内容对不上
-      writeSha256Sums(runDir);
-      // 清掉该日 zip 缓存, 下次下载按新截图重新打包
+      // 清单/校验和写入失败(例如 Windows 下被 Excel 占用)只拒绝本次请求,
+      // 绝不能让异常冒出子进程回调导致整个服务进程崩溃。
       try {
-        fs.readdirSync(ZIP_DIR).forEach(function (n) {
-          if (n.indexOf('archive_' + dayKey) === 0) { try { fs.unlinkSync(path.join(ZIP_DIR, n)); } catch (e) {} }
-        });
-      } catch (e) {}
-      console.log('[reshoot] ' + dayKey + ' 重渲染 ' + (result.ok || 0) + '/' + jobs.length + ' 张; 磁盘补录 ' + rows.filter(function (r) { return !raw || raw.indexOf(r.fileRel) < 0; }).length + ' 条');
-      resolve({ ok: def(result.ok, 0), failed: def(result.failed, 0), total: jobs.length });
+        atomicWrite(mf, '\ufeff' + body.join('\n') + '\n');
+        // PNG 已替换: 同步重算校验清单, 否则 SHA256SUMS 与归档内容对不上
+        writeSha256Sums(runDir);
+        // 清掉该日 zip 缓存, 下次下载按新截图重新打包
+        try {
+          fs.readdirSync(ZIP_DIR).forEach(function (n) {
+            if (n.indexOf('archive_' + dayKey) === 0) { try { fs.unlinkSync(path.join(ZIP_DIR, n)); } catch (e) {} }
+          });
+        } catch (e) {}
+        console.log('[reshoot] ' + dayKey + ' 重渲染 ' + (result.ok || 0) + '/' + jobs.length + ' 张; 磁盘补录 ' + rows.filter(function (r) { return !raw || raw.indexOf(r.fileRel) < 0; }).length + ' 条');
+        resolve({ ok: def(result.ok, 0), failed: def(result.failed, 0), total: jobs.length });
+      } catch (e) {
+        reject(e);
+      }
     });
   });
 }
@@ -2623,6 +2699,45 @@ function lookupHistoricCommands(names) {
   return out;
 }
 
+// 从索引库反查归档批次的权威时间戳: {run_id: ts毫秒}。
+// 用于给重建/补录的清单行回填「时间」列, 否则重出截图时 PNG header 的时间位置是空白。
+function lookupHistoricTimes(dates) {
+  const out = {};
+  if (!dates || !dates.length) return out;
+  const dbPath = path.join(EVIDENCE_DIR, 'index.db');
+  const py = detectPython();
+  if (!py || !fs.existsSync(dbPath)) return out;
+  let tmp = '';
+  try {
+    tmp = path.join(os.tmpdir(), 'di_timelookup_' + process.pid + '_' + Date.now() + '.json');
+    fs.writeFileSync(tmp, JSON.stringify(dates), 'utf8');
+    const o = execFileSync(py, [path.join(ROOT, 'scripts', 'index_evidence.py'),
+      '--db', dbPath, '--lookup-time', tmp],
+      { encoding: 'utf8', timeout: 15000, stdio: ['ignore', 'pipe', 'ignore'] });
+    const r = JSON.parse(String(o).trim().split('\n').slice(-1)[0]);
+    Object.keys(r || {}).forEach(function (k) { out[k] = r[k]; });
+  } catch (e) {
+    console.warn('[evidence] 历史时间反查失败(将用文件名批次兜底): ' + e.message.slice(0, 120));
+  } finally {
+    try { if (tmp) fs.unlinkSync(tmp); } catch (e) {}
+  }
+  return out;
+}
+
+// 归档时间文本: 索引库的真实批次 ts 优先; 查不到用「日期 + 文件名批次」兜底(批次即采集时刻)。
+// 不用文件 mtime 冒充采集时间: 补录/复制过的文件 mtime 不可信。
+function evidenceTimeText(dayKey, tag, histTimes) {
+  const compact = String(dayKey).replace(/-/g, '');
+  let ts = 0;
+  Object.keys(histTimes || {}).forEach(function (rid) {
+    const p = String(rid).split('_');
+    if (p[0] === compact && p.slice(1).join('_') === String(tag)) ts = histTimes[rid];
+  });
+  if (ts) return fmtTs(ts);
+  const m = /^(\d{2})(\d{2})(\d{2})(?:_\d+)?$/.exec(String(tag || ''));
+  return m ? dayKey + ' ' + m[1] + ':' + m[2] + ':' + m[3] : '';
+}
+
 function repairDayMeta(day, dayDir) {
   const sumPath = path.join(dayDir, '00_summary.json');
   const needed = !fs.existsSync(sumPath) || !fs.existsSync(path.join(dayDir, 'manifest.csv'))
@@ -2639,6 +2754,7 @@ function repairDayMeta(day, dayDir) {
       if (cd && cd.name) cmdByName[String(cd.name)] = cd;
     });
     const histCmds = lookupHistoricCommands(Object.keys(cmdByName));
+    const histTimes = lookupHistoricTimes([day]);
     const batchStats = {}; // tag -> {ts, servers:{}, commands, shots, rows:[]}
     fs.readdirSync(dayDir).forEach(function (srv) {
       const sub = path.join(dayDir, srv);
@@ -2667,7 +2783,7 @@ function repairDayMeta(day, dayDir) {
           const hist = histCmds[String(cmdName || '')];
           const cd = hist || cmdByName[String(cmdName || '')];
           row = [tag, seq, srv, srv, cd ? String(cd.id || '') : '', cmdName,
-            cd ? def(cd.command, '') : '', '', '', 0, '', 0, '', '', ''];
+            cd ? def(cd.command, '') : '', evidenceTimeText(day, tag, histTimes), '', 0, '', 0, '', '', ''];
           b.rowsByCmd[ck] = row;
           b.rows.push(row);
         }
@@ -2856,6 +2972,8 @@ function handleApi(req, res, parsed) {
           value: val, unit: e && e.latest && e.latest.parsed ? e.latest.parsed.unit : '',
           severity: sev, online: e ? e.online : false, error: e ? e.error : null,
           errorCategory: e ? (e.errorCategory || null) : null,
+          // 前端据此判断是否显示「历史数据」入口(只给内存/磁盘两类指标)
+          metric: (inferParser(chk) === 'free') ? 'mem' : (inferParser(chk) === 'df' ? 'disk' : ''),
           ts: e && e.latest ? e.latest.ts : 0, hasRaw: !!(e && e.latest && e.latest.raw) };
       });
       servers.push({ id: server.id, name: server.name, host: server.host, group: server.group || '', checks: checks });
@@ -3006,6 +3124,39 @@ function handleApi(req, res, parsed) {
         saved: (config.servers || []).filter(function (s) { return s && s.ssh && s.ssh.password; }).length,
         broken: Object.keys(brokenCipher).length },
       warnings: duplicateHosts() });
+  }
+  // 指标历史: 内存/磁盘每次轮询与巡检的使用率(精简字段), 走 index.db 的 metric_history。
+  if (p === '/api/metrics/history' && req.method === 'GET') {
+    const q = url.parse(req.url, true).query;
+    const dbPath = path.join(EVIDENCE_DIR, 'index.db');
+    const py = detectPython();
+    if (!py || !fs.existsSync(dbPath)) return sendJSON(res, 200, { available: false, rows: [] });
+    const where = [], params = [];
+    if (q.metric === 'mem' || q.metric === 'disk') { where.push('metric=?'); params.push(String(q.metric)); }
+    if (q.server) { where.push('server_id=?'); params.push(String(q.server)); }
+    if (q.alert === 'alert') where.push("severity IN ('warning','critical')");
+    else if (q.alert === 'ok') where.push("severity='ok'");
+    if (q.from) { where.push('ts>=?'); params.push(Number(q.from) || 0); }
+    if (q.to) { where.push('ts<=?'); params.push(Number(q.to) || 0); }
+    const limit = Math.min(Math.max(parseInt(q.limit, 10) || 500, 1), 5000);
+    const sql = 'SELECT ts,source,metric,server_id,server_name,server_ip,value,severity'
+      + ' FROM metric_history' + (where.length ? (' WHERE ' + where.join(' AND ')) : '')
+      + ' ORDER BY ts DESC LIMIT ' + limit;
+    try {
+      const qspec = path.join(DATA_DIR, '_mqspec_' + process.pid + '.json');
+      atomicWrite(qspec, JSON.stringify({ db: dbPath, sql: sql, params: params }));
+      const code = 'import json,sqlite3,sys\n'
+        + 'p=json.load(open(sys.argv[1],encoding="utf-8"))\n'
+        + 'c=sqlite3.connect(p["db"]).cursor()\n'
+        + 'cols=[d[0] for d in c.execute(p["sql"],p["params"]).description]\n'
+        + 'rows=[dict(zip(cols,r)) for r in c.execute(p["sql"],p["params"]).fetchall()]\n'
+        + 'print(json.dumps(rows))\n';
+      const out = execFileSync(py, ['-c', code, qspec], { encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore'] });
+      try { fs.unlinkSync(qspec); } catch (e) {}
+      return sendJSON(res, 200, { available: true, rows: JSON.parse(String(out).trim() || '[]') });
+    } catch (e) {
+      return sendJSON(res, 200, { available: false, rows: [], error: e.message });
+    }
   }
   // 历史检索: 走 sqlite 索引, 支持按服务器/状态/日期范围/关键字
   if (p === '/api/evidence/search' && req.method === 'GET') {
@@ -3271,7 +3422,9 @@ function handleApi(req, res, parsed) {
     if (!dir || dir.indexOf(rootAbs) !== 0) return sendJSON(res, 200, { shots: [] });
     const shots = fs.readdirSync(dir).filter(function (f) { return /\.png$/i.test(f); }).sort().map(function (f) {
       const full = path.join(dir, f);
-      return { name: f, rel: path.relative(rootAbs, full).replace(/\\/g, '/'), bytes: fs.statSync(full).size };
+      const st = fs.statSync(full);
+      // mtime 作为截图版本号: 重出截图后 URL 变化, 浏览器不会拿缓存的旧图。
+      return { name: f, rel: path.relative(rootAbs, full).replace(/\\/g, '/'), bytes: st.size, mtime: Math.floor(st.mtimeMs) };
     });
     return sendJSON(res, 200, { shots: shots, dir: path.relative(rootAbs, dir).replace(/\\/g, '/') });
   }

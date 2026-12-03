@@ -66,6 +66,22 @@ CREATE TABLE IF NOT EXISTS cmds (
 CREATE INDEX IF NOT EXISTS idx_cmds_server  ON cmds(server_id);
 CREATE INDEX IF NOT EXISTS idx_cmds_status  ON cmds(status);
 CREATE INDEX IF NOT EXISTS idx_runs_date    ON runs(date);
+-- 指标历史: 每次轮询/定时巡检采到的内存/磁盘使用率单独留痕, 与归档索引相互独立。
+-- 只存精简字段(时间/来源/指标/服务器名/IP/使用率/告警级别), 不存原始输出。
+CREATE TABLE IF NOT EXISTS metric_history (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  ts          INTEGER,      -- 采集时间(毫秒)
+  source      TEXT,         -- poll 轮询 / scheduled 定时 / manual 手动
+  metric      TEXT,         -- mem 内存 / disk 磁盘
+  server_id   TEXT,
+  server_name TEXT,
+  server_ip   TEXT,
+  value       REAL,         -- 使用率百分比
+  severity    TEXT          -- ok / warning / critical (写入时按当时阈值计算)
+);
+CREATE INDEX IF NOT EXISTS idx_mh_metric_ts ON metric_history(metric, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_mh_server    ON metric_history(server_id);
+CREATE INDEX IF NOT EXISTS idx_mh_severity  ON metric_history(severity);
 """
 
 
@@ -77,6 +93,31 @@ def connect(db_path):
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.executescript(SCHEMA)
     return conn
+
+
+def append_metrics(conn, rows):
+    """批量写入指标历史。rows 为 dict 列表, 字段缺失用 None 兜底。"""
+    cur = conn.cursor()
+    data = [(r.get("ts"), r.get("source"), r.get("metric"), r.get("server_id"),
+             r.get("server_name"), r.get("server_ip"), r.get("value"), r.get("severity"))
+            for r in rows if isinstance(r, dict)]
+    if not data:
+        return 0
+    cur.executemany(
+        "INSERT INTO metric_history(ts,source,metric,server_id,server_name,server_ip,value,severity)"
+        " VALUES(?,?,?,?,?,?,?,?)", data)
+    conn.commit()
+    return len(data)
+
+
+def query_metrics(conn, spec):
+    """按给定 SQL/参数查询, 以 JSON 数组输出(纯 ASCII, 跨平台一致)。"""
+    cur = conn.cursor()
+    sql = spec.get("sql")
+    params = spec.get("params") or []
+    cols = [d[0] for d in cur.execute(sql, params).description]
+    rows = [dict(zip(cols, r)) for r in cur.execute(sql, params).fetchall()]
+    return rows
 
 
 def upsert_run(conn, spec):
@@ -264,6 +305,9 @@ def main():
     ap.add_argument("--rebuild")
     ap.add_argument("--stats", action="store_true")
     ap.add_argument("--lookup-command", help="命令名列表 JSON 文件, 返回历史真实的 command_id/command")
+    ap.add_argument("--lookup-time", help="日期列表 JSON 文件, 返回 {run_id: ts毫秒}, 用于回填重建清单的时间列")
+    ap.add_argument("--append-metrics", help="指标历史记录 JSON 文件(数组), 批量写入 metric_history")
+    ap.add_argument("--query-metrics", help="指标历史查询 spec JSON 文件, 含 sql/params, 返回 JSON 数组")
     args = ap.parse_args()
 
     conn = connect(args.db)
@@ -272,6 +316,14 @@ def main():
             spec = json.load(f)
         upsert_run(conn, spec)
         print(json.dumps({"ok": True, "action": "upsert"}))
+    elif args.append_metrics:
+        with open(args.append_metrics, "r", encoding="utf-8") as f:
+            rows = json.load(f)
+        print(json.dumps({"ok": True, "action": "append-metrics", "added": append_metrics(conn, rows)}))
+    elif args.query_metrics:
+        with open(args.query_metrics, "r", encoding="utf-8") as f:
+            spec = json.load(f)
+        print(json.dumps(query_metrics(conn, spec)))
     elif args.rebuild:
         n = rebuild(conn, args.rebuild)
         print(json.dumps({"ok": True, "action": "rebuild", "runs": n}))
@@ -288,6 +340,18 @@ def main():
                 "ORDER BY ts DESC LIMIT 1", (nm,)).fetchone()
             if row:
                 out[nm] = {"id": row[0] or "", "command": row[1] or ""}
+        print(json.dumps(out))
+    elif args.lookup_time:
+        # 按日期反查归档批次的权威时间戳(毫秒), 用于重建清单/重出截图时回填时间列。
+        # 只返回 runs 表里真实存在的值, 查不到就不返回, 由调用方用文件名批次兜底, 绝不伪造。
+        with open(args.lookup_time, "r", encoding="utf-8") as f:
+            dates = json.load(f)
+        out = {}
+        cur = conn.cursor()
+        for d in dates:
+            for rid, ts in cur.execute("SELECT run_id, ts FROM runs WHERE date=?", (d,)):
+                if ts:
+                    out[rid] = ts
         print(json.dumps(out))
     elif args.stats:
         cur = conn.cursor()

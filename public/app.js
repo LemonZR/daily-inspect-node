@@ -447,6 +447,89 @@ function renderAlerts() {
   });
 }
 
+// ---------------- 指标历史(内存/磁盘) ----------------
+var METRIC_VIEW = { metric: '', loading: false };
+function metricKindOfCmd(cmdId) {
+  var found = '';
+  (STATUS.servers || []).forEach(function (s) {
+    (s.checks || []).forEach(function (c) { if (c.id === cmdId && c.metric) found = c.metric; });
+  });
+  return found;
+}
+function openMetricHistory(metric, cmdName) {
+  METRIC_VIEW.metric = metric;
+  var title = document.getElementById('metricModalTitle');
+  if (title) title.textContent = (metric === 'mem' ? '内存使用情况' : '磁盘空间使用情况') + ' · 历史记录';
+  // 填服务器下拉: 从 STATUS 取, 只保留有该指标的服务器
+  var sel = document.getElementById('mfServer');
+  if (sel) {
+    var keep = sel.value || '';
+    sel.innerHTML = '<option value="">全部服务器</option>';
+    (STATUS.servers || []).forEach(function (s) {
+      var hit = (s.checks || []).some(function (c) { return c.metric === metric; });
+      if (hit) sel.innerHTML += '<option value="' + esc(s.id) + '">' + esc(s.name) + '（' + esc(s.host) + '）</option>';
+    });
+    sel.value = keep;
+  }
+  var modal = document.getElementById('metricModal');
+  if (modal) modal.hidden = false;
+  loadMetricHistory();
+}
+function closeMetricHistory() {
+  var modal = document.getElementById('metricModal');
+  if (modal) modal.hidden = true;
+}
+function loadMetricHistory() {
+  if (METRIC_VIEW.loading) return;
+  METRIC_VIEW.loading = true;
+  var body = document.getElementById('metricHistoryBody');
+  if (body) body.innerHTML = '<div class="placeholder">加载中…</div>';
+  var q = [];
+  q.push('metric=' + encodeURIComponent(METRIC_VIEW.metric));
+  var sid = (document.getElementById('mfServer') || {}).value || '';
+  var alert = (document.getElementById('mfAlert') || {}).value || '';
+  var limit = (document.getElementById('mfLimit') || {}).value || '500';
+  if (sid) q.push('server=' + encodeURIComponent(sid));
+  if (alert) q.push('alert=' + encodeURIComponent(alert));
+  q.push('limit=' + encodeURIComponent(limit));
+  api.get('/api/metrics/history?' + q.join('&')).then(function (r) {
+    METRIC_VIEW.loading = false;
+    var rows = (r && r.rows) || [];
+    var count = document.getElementById('mfCount');
+    if (count) count.textContent = '共 ' + rows.length + ' 条' + (r && r.available === false ? '（索引不可用）' : '');
+    if (!rows.length) { if (body) body.innerHTML = '<div class="placeholder">暂无记录（采集后自动入库）</div>'; return; }
+    var h = '<table class="metric-table"><thead><tr><th>采集时间</th><th>来源</th><th>服务器名称</th><th>服务器 IP</th><th>使用率</th><th>状态</th></tr></thead><tbody>';
+    rows.forEach(function (row) {
+      var sev = row.severity || 'ok';
+      var cls = sev === 'critical' ? 'critical' : sev === 'warning' ? 'warning' : 'ok';
+      var sevText = sev === 'critical' ? '严重告警' : sev === 'warning' ? '警告' : '正常';
+      var srcText = row.source === 'poll' ? '轮询' : row.source === 'scheduled' ? '定时任务' : row.source === 'manual' ? '手动巡检' : (row.source || '-');
+      h += '<tr class="' + cls + '">' +
+        '<td>' + esc(fmtTs(row.ts)) + '</td>' +
+        '<td>' + esc(srcText) + '</td>' +
+        '<td>' + esc(row.server_name) + '</td>' +
+        '<td>' + esc(row.server_ip) + '</td>' +
+        '<td class="m-val">' + r1(row.value) + '%</td>' +
+        '<td><span class="m-sev ' + cls + '">' + sevText + '</span></td></tr>';
+    });
+    h += '</tbody></table>';
+    if (body) body.innerHTML = h;
+  }, function (err) {
+    METRIC_VIEW.loading = false;
+    if (body) body.innerHTML = '<div class="placeholder">加载失败：' + esc(err && err.message || err) + '</div>';
+  });
+}
+function bindMetricModal() {
+  var close = document.getElementById('btnCloseMetric');
+  if (close) close.onclick = closeMetricHistory;
+  ['mfServer', 'mfAlert', 'mfLimit'].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) el.onchange = loadMetricHistory;
+  });
+  var rf = document.getElementById('mfRefresh');
+  if (rf) rf.onclick = loadMetricHistory;
+}
+
 async function renderCmd(cmdId) {
   var cmd = (CFG.commands || []).find(function (c) { return c.id === cmdId; });
   if (!cmd) return;
@@ -456,9 +539,16 @@ async function renderCmd(cmdId) {
     var meta = s.checks.find(function (x) { return x.id === cmdId; }) || {};
     return fetchResult(s.id, cmdId, meta.ts || 0).then(function (o) { return { s: s, r: o.s, failed: o.failed }; });
   }));
+  var kind = metricKindOfCmd(cmdId);
   var html = '';
+  if (kind) {
+    html += '<div class="metric-entry"><button class="btn tiny ghost" id="btnMetricHistory" title="查看每次轮询与定时任务的使用率历史">' +
+      ico('clock') + ' 历史数据</button></div>';
+  }
   cards.forEach(function (it) { html += renderCard(cmd, it.s, it.r, it.failed); });
   content.innerHTML = html || '<div class="placeholder">该命令未分配给任何服务器</div>';
+  var mbtn = document.getElementById('btnMetricHistory');
+  if (mbtn) mbtn.onclick = function () { openMetricHistory(kind, cmd.name); };
 }
 function renderCard(cmd, srv, res, failed) {
   var meta = srv.checks.find(function (x) { return x.id === cmd.id; }) || {};
@@ -584,6 +674,7 @@ function bindEvents() {
   document.getElementById('btnRunNow').onclick = doRunNow;
   document.getElementById('btnCloseDetail').onclick = function () { document.getElementById('detailModal').hidden = true; };
   document.getElementById('btnDownloadShot').onclick = downloadDetailShot;
+  bindMetricModal();
   document.getElementById('btnRefreshEvidence').onclick = refreshEvidence;
   var lockAllToggle = document.getElementById('btnLockAllToggle');
   if (lockAllToggle) lockAllToggle.onclick = function () {
@@ -1255,10 +1346,13 @@ function runSearch() {
 // ---------------- 归档留证 ----------------
 // /shot/ 地址按路径段编码, 兼容中文「服务器名称」目录。
 // key=日期 或 日期/批次(旧布局); rel 若已是相对归档根的完整路径, 传 key='' 即可。
-function shotUrl(key, rel) {
+// v=文件 mtime/批次时间戳: 重出截图后 URL 变化, 浏览器不会拿缓存的旧图(服务端 no-cache 无校验器时不可靠)。
+function shotUrl(key, rel, v) {
   var s = String(rel || '').replace(/\\/g, '/').replace(/^\.\//, '');
   if (key) s = String(key).replace(/\\/g, '/').replace(/\/+$/, '') + '/' + s;
-  return '/shot/' + s.split('/').filter(function (x) { return x; }).map(function (x) { return encodeURIComponent(x); }).join('/');
+  var u = '/shot/' + s.split('/').filter(function (x) { return x; }).map(function (x) { return encodeURIComponent(x); }).join('/');
+  if (v) u += '?v=' + encodeURIComponent(v);
+  return u;
 }
 // 从执行历史点「查看归档」: 跳转到归档留证视图, 展开目标日期, 滚动到对应批次并高亮突出显示。
 // runId 形如 20261123_233000 (或 _233000_2) -> 批次 233000 / 233000_2, 与 manifest 的批次号一致。
@@ -1809,7 +1903,7 @@ function renderArchiveShots(shots, meta, key, folder, displayName, batch) {
         '</span><span class="batch-count">' + byTag[tag].length + ' 张截图</span></div>';
     }
     byTag[tag].forEach(function (sh) {
-      var m = meta[sh.name] || {}, u = shotUrl('', sh.rel);
+      var m = meta[sh.name] || {}, u = shotUrl('', sh.rel, sh.mtime);
       html += '<div class="shot-block"><div class="hrow">' +
         '<span class="time">' + esc((m.seq ? m.seq + ' ' : '') + (m.commandName || prettyShotName(sh.name, folder))) + '</span>' +
         (m.status ? '<span class="badge ' + (m.status === 'ok' ? 'ok' : 'off') + '">' + (m.status === 'ok' ? '成功' : '失败') + '</span>' : '') +

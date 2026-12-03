@@ -992,15 +992,60 @@ function parseMpstat(raw) {
   const kv = allRec ? { 'CPU总数': cores.length, '平均用户态%': Math.round(allRec.usr * 100) / 100, '平均系统态%': Math.round(allRec.sys * 100) / 100, '平均空闲%': Math.round(allRec.idle * 100) / 100 } : null;
   return { value: value, unit: '%', cores: cores, kv: kv, table: null, text: '' };
 }
+// 把 free 输出的单个字节数转成数值: 兼容纯字节(16708838400)与带单位(109G / 3.9G / 554M / 0B / 14Gi)。
+// 老实现只做 +p[1], 遇到 free -h 的 "109G" 会得到 NaN, 导致内存数值与告警全部失效。
+function parseMemBytes(s) {
+  if (s == null) return null;
+  const m = /^([0-9]*\.?[0-9]+)\s*([KMGTPE]?)i?B?$/i.exec(String(s).trim());
+  if (!m) return null;
+  const num = parseFloat(m[1]);
+  if (!isFinite(num)) return null;
+  const unit = (m[2] || '').toUpperCase();
+  const mult = { '': 1, K: 1024, M: 1024 * 1024, G: 1024 * 1024 * 1024,
+    T: 1024 * 1024 * 1024 * 1024, P: 1024 * 1024 * 1024 * 1024 * 1024,
+    E: 1024 * 1024 * 1024 * 1024 * 1024 * 1024 }[unit] || 1;
+  return num * mult;
+}
 function parseFree(raw) {
-  const lines = raw.trim().split('\n'); let mem = null, swap = null;
+  // raw 可能带 ANSI 颜色码(自定义命令里加了 color 时), 先剥离再解析
+  const lines = stripAnsi(raw).trim().split('\n');
+  let mem = null, swap = null, memTokens = null, swapTokens = null, explicitPct = null;
   for (let i = 0; i < lines.length; i++) {
-    const p = lines[i].split(/\s+/);
-    if (lines[i].indexOf('Mem:') === 0) mem = { total: +p[1], used: +p[2], free: +p[3], shared: +p[4], buffcache: +p[5], available: +p[6] };
-    else if (lines[i].indexOf('Swap:') === 0) swap = { total: +p[1], used: +p[2], free: +p[3] };
+    const line = lines[i];
+    const p = line.trim().split(/\s+/);
+    // 用户自定义命令(如 free -h | awk ...)可能自己算出并打印「使用率: 87.16%」。
+    // 这是命令作者明确给出的使用率, 优先采用, 避免从四舍五入的 G 值反推产生偏差。
+    const pm = /使用率\s*[:：]\s*([0-9]*\.?[0-9]+)\s*%/.exec(line);
+    if (pm) {
+      const v = parseFloat(pm[1]);
+      if (isFinite(v) && v >= 0 && v <= 100) explicitPct = v;
+    }
+    if (line.indexOf('Mem:') === 0) {
+      memTokens = p.slice(1);
+      mem = { total: parseMemBytes(p[1]), used: parseMemBytes(p[2]), free: parseMemBytes(p[3]),
+        shared: parseMemBytes(p[4]), buffcache: parseMemBytes(p[5]), available: parseMemBytes(p[6]) };
+    } else if (line.indexOf('Swap:') === 0) {
+      swapTokens = p.slice(1);
+      swap = { total: parseMemBytes(p[1]), used: parseMemBytes(p[2]), free: parseMemBytes(p[3]) };
+    }
   }
-  const usedPct = mem && mem.total ? (100 * (mem.total - mem.available) / mem.total) : null;
-  return { value: usedPct, unit: '%', kv: { '内存总量': fmtBytes(mem && mem.total), '已用': fmtBytes(mem && mem.used), '可用': fmtBytes(mem && mem.available), 'Swap总量': fmtBytes(swap && swap.total) }, table: null, text: '' };
+  let usedPct = explicitPct;
+  if (usedPct == null && mem && mem.total != null && mem.available != null && mem.total > 0)
+    usedPct = clamp(100 * (mem.total - mem.available) / mem.total, 0, 100);
+  // 展示值: 能解析成字节就格式化, 否则回退到原始 token, 不再出现 "NaN B"
+  function memCell(obj, tokens, key, idx) {
+    const v = obj && obj[key];
+    if (v != null && isFinite(v)) return fmtBytes(v);
+    const t = tokens && tokens[idx];
+    return t ? t : '-';
+  }
+  const kv = {
+    '内存总量': memCell(mem, memTokens, 'total', 0),
+    '已用': memCell(mem, memTokens, 'used', 1),
+    '可用': memCell(mem, memTokens, 'available', 5),
+    'Swap总量': memCell(swap, swapTokens, 'total', 0)
+  };
+  return { value: usedPct, unit: '%', kv: kv, table: null, text: '' };
 }
 function parseDf(raw, ignoreCfg) {
   const lines = stripAnsi(raw).trim().split('\n'); const rows = [];
